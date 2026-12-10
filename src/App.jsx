@@ -48,7 +48,9 @@ import {
   FolderOpen,
   FolderPlus,
   Package,
-  RefreshCw
+  RefreshCw,
+  DollarSign,
+  RotateCcw
 } from 'lucide-react';
 
 // 1. Firebase Configuration
@@ -67,19 +69,54 @@ const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
 const auth = getAuth(app);
 
+// Extract canonical MTG card colors from a Scryfall card object
+const extractCardColors = (cardObj) => {
+  if (!cardObj) return [];
+  if (Array.isArray(cardObj.colors)) {
+    return cardObj.colors;
+  }
+  if (Array.isArray(cardObj.card_faces) && cardObj.card_faces.length > 0) {
+    const faceColors = new Set();
+    cardObj.card_faces.forEach((f) => {
+      (f.colors || []).forEach((c) => faceColors.add(c));
+    });
+    return Array.from(faceColors);
+  }
+  return Array.isArray(cardObj.color_identity) ? cardObj.color_identity : [];
+};
+
+// Parse color strings from CSV exports (e.g. "W,U", "RU", "Red", "Colorless")
+const parseCsvColors = (raw) => {
+  if (!raw || !raw.trim()) return null;
+  const upper = raw.toUpperCase().trim();
+  if (upper === 'COLORLESS' || upper === 'C' || upper === 'NONE') return [];
+  const found = [];
+  if (upper.includes('W') || upper.includes('WHITE')) found.push('W');
+  if (upper.includes('U') || upper.includes('BLUE')) found.push('U');
+  if (upper.includes('B') || upper.includes('BLACK')) found.push('B');
+  if (upper.includes('R') || upper.includes('RED')) found.push('R');
+  if (upper.includes('G') || upper.includes('GREEN')) found.push('G');
+  return found.length > 0 ? found : [];
+};
+
 // Helper for Mana Badges
 const renderManaBadges = (colors = []) => {
-  if (!colors || colors.length === 0) return <span className="text-xs text-gray-400 bg-gray-800 px-2 py-0.5 rounded">Colorless</span>;
+  const normalized = Array.isArray(colors)
+    ? colors.filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(String(c).toUpperCase())).map((c) => String(c).toUpperCase())
+    : [];
+  if (normalized.length === 0) {
+    return <span className="text-xs text-gray-400 bg-gray-800 px-2 py-0.5 rounded">Colorless</span>;
+  }
   const colorMap = {
     W: 'bg-yellow-100 text-yellow-900 border-yellow-300',
-    U: 'bg-blue-600 text-white',
+    U: 'bg-blue-600 text-white border-blue-500',
     B: 'bg-gray-900 text-gray-200 border-gray-700',
-    R: 'bg-red-600 text-white',
-    G: 'bg-emerald-600 text-white'
+    R: 'bg-red-600 text-white border-red-500',
+    G: 'bg-emerald-600 text-white border-emerald-500'
   };
   return (
     <div className="flex gap-1">
-      {colors.map((c) => (
+      {normalized.map((c) => (
         <span key={c} className={`text-xs font-bold px-1.5 py-0.5 rounded border ${colorMap[c] || 'bg-gray-700 text-white'}`}>
           {c}
         </span>
@@ -97,17 +134,26 @@ const parseSafeNumber = (val, fallback = 0) => {
   return isNaN(parsed) ? fallback : parsed;
 };
 
-// Global Scryfall CDN resolver cache & rate-limited queue to prevent HTTP 429 errors
+// Global Scryfall CDN & metadata resolver caches to prevent HTTP 429 errors
 const scryfallCdnCache = new Map();
+const scryfallMetaCache = new Map();
 
 try {
   const stored = localStorage.getItem('scryfall_cdn_cache_v1');
   if (stored) {
     const parsed = JSON.parse(stored);
     Object.entries(parsed).forEach(([k, v]) => {
-      // Exclude previous fallback errors from cache so they get retried
       if (v && !v.includes('back.jpg')) {
         scryfallCdnCache.set(k, v);
+      }
+    });
+  }
+  const storedMeta = localStorage.getItem('scryfall_meta_cache_v1');
+  if (storedMeta) {
+    const parsedMeta = JSON.parse(storedMeta);
+    Object.entries(parsedMeta).forEach(([k, v]) => {
+      if (v && typeof v === 'object') {
+        scryfallMetaCache.set(k, v);
       }
     });
   }
@@ -126,8 +172,115 @@ const debouncedSaveCdnCache = () => {
         obj[k] = v;
       }
       localStorage.setItem('scryfall_cdn_cache_v1', JSON.stringify(obj));
+
+      const metaObj = {};
+      let metaCount = 0;
+      for (const [k, v] of scryfallMetaCache.entries()) {
+        if (metaCount++ > 2500) break;
+        metaObj[k] = v;
+      }
+      localStorage.setItem('scryfall_meta_cache_v1', JSON.stringify(metaObj));
     } catch (e) {}
   }, 1000);
+};
+
+const getCardCacheKey = (cardName, setCode = '') => {
+  const cleanName = (cardName || '').replace(/^"|"$/g, '').trim().toLowerCase();
+  const cleanSet = (setCode || '').replace(/[^a-zA-Z0-9]/g, '').trim().toLowerCase();
+  return cleanSet && cleanSet !== 'csv' ? `${cleanName}_${cleanSet}` : cleanName;
+};
+
+const getEffectiveCardData = (card) => {
+  const nameKey = (card.name || '').trim().toLowerCase();
+  const setKey = getCardCacheKey(card.name, card.setCode);
+  const meta = scryfallMetaCache.get(setKey) || scryfallMetaCache.get(nameKey);
+
+  const isUnresolvedImport = card.typeLine === 'Imported Card';
+  const rawColors = Array.isArray(card.colors) ? card.colors : [];
+  const hasPlaceholderColor = isUnresolvedImport && rawColors.length === 1 && rawColors[0] === 'C';
+
+  const colors = (meta && (hasPlaceholderColor || !Array.isArray(card.colors)))
+    ? meta.colors
+    : rawColors;
+
+  const rarity = (meta && isUnresolvedImport && meta.rarity)
+    ? meta.rarity
+    : (card.rarity || 'common');
+
+  const imageUrl = (card.imageUrl && card.imageUrl.includes('cards.scryfall.io'))
+    ? card.imageUrl
+    : (meta?.imageUrl || card.imageUrl || '');
+
+  return { ...card, colors, rarity, imageUrl };
+};
+
+const RARITY_RANK = { common: 1, uncommon: 2, rare: 3, mythic: 4 };
+
+// Unified card filtering and sorting helper for personal and community collections
+const filterAndSortCards = (cardList, {
+  searchTerm = '',
+  color = 'ALL',
+  rarity = 'ALL',
+  foil = 'ALL',
+  minPrice = '',
+  maxPrice = '',
+  box = 'ALL',
+  sortBy = 'DEFAULT'
+}) => {
+  const term = searchTerm.trim().toLowerCase();
+  const hasMin = minPrice !== '' && !isNaN(parseFloat(minPrice));
+  const hasMax = maxPrice !== '' && !isNaN(parseFloat(maxPrice));
+  const minVal = hasMin ? parseFloat(minPrice) : 0;
+  const maxVal = hasMax ? parseFloat(maxPrice) : Infinity;
+
+  const filtered = cardList
+    .map(getEffectiveCardData)
+    .filter((c) => {
+      const matchesSearch = !term ||
+        (c.name || '').toLowerCase().includes(term) ||
+        (c.setName || '').toLowerCase().includes(term) ||
+        (c.setCode || '').toLowerCase().includes(term);
+
+      const cardColors = Array.isArray(c.colors)
+        ? c.colors.filter((col) => ['W', 'U', 'B', 'R', 'G'].includes(String(col).toUpperCase())).map((col) => String(col).toUpperCase())
+        : [];
+
+      let matchesColor = true;
+      if (color === 'C') {
+        matchesColor = cardColors.length === 0;
+      } else if (color === 'M') {
+        matchesColor = cardColors.length > 1;
+      } else if (color !== 'ALL') {
+        matchesColor = cardColors.includes(color);
+      }
+
+      const matchesRarity = rarity === 'ALL' || (c.rarity || '').toLowerCase() === rarity.toLowerCase();
+
+      const matchesFoil = foil === 'ALL' ||
+        (foil === 'FOIL' && Boolean(c.isFoil)) ||
+        (foil === 'NON_FOIL' && !c.isFoil);
+
+      const cardPrice = parseSafeNumber(c.price, 0);
+      const matchesPrice = cardPrice >= minVal && cardPrice <= maxVal;
+
+      const matchesBox = box === 'ALL' ||
+        (box === '__NONE__' && !c.boxName) ||
+        (c.boxName || '') === box;
+
+      return matchesSearch && matchesColor && matchesRarity && matchesFoil && matchesPrice && matchesBox;
+    });
+
+  if (sortBy === 'PRICE_DESC') {
+    filtered.sort((a, b) => parseSafeNumber(b.price, 0) - parseSafeNumber(a.price, 0));
+  } else if (sortBy === 'PRICE_ASC') {
+    filtered.sort((a, b) => parseSafeNumber(a.price, 0) - parseSafeNumber(b.price, 0));
+  } else if (sortBy === 'NAME_ASC') {
+    filtered.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  } else if (sortBy === 'RARITY_DESC') {
+    filtered.sort((a, b) => (RARITY_RANK[(b.rarity || '').toLowerCase()] || 0) - (RARITY_RANK[(a.rarity || '').toLowerCase()] || 0));
+  }
+
+  return filtered;
 };
 
 // Rate-limited FIFO queue with polite 150ms delay between calls & 429 backoff
@@ -144,8 +297,12 @@ class ScryfallRateLimitedQueue {
     const cacheKey = `${cleanName.toLowerCase()}_${cleanSet}`;
 
     // 1. Instant Cache Hit (0ms, 0 API calls)
+    if (scryfallMetaCache.has(cacheKey)) {
+      onResolved(scryfallMetaCache.get(cacheKey));
+      return;
+    }
     if (scryfallCdnCache.has(cacheKey)) {
-      onResolved(scryfallCdnCache.get(cacheKey));
+      onResolved({ imageUrl: scryfallCdnCache.get(cacheKey) });
       return;
     }
 
@@ -167,8 +324,8 @@ class ScryfallRateLimitedQueue {
     const { cleanName, cleanSet, cacheKey, onResolved } = item;
 
     // Check again in case a duplicate was resolved while waiting in queue
-    if (scryfallCdnCache.has(cacheKey)) {
-      onResolved(scryfallCdnCache.get(cacheKey));
+    if (scryfallMetaCache.has(cacheKey)) {
+      onResolved(scryfallMetaCache.get(cacheKey));
       setTimeout(() => this.processNext(), 10);
       return;
     }
@@ -215,19 +372,26 @@ class ScryfallRateLimitedQueue {
                              data.card_faces?.[0]?.image_uris?.normal || 
                              data.image_uris?.large || 
                              'https://cards.scryfall.io/back.jpg';
+        const meta = {
+          imageUrl: directCdnUrl,
+          colors: extractCardColors(data),
+          rarity: data.rarity || 'common',
+          typeLine: data.type_line || ''
+        };
         
         if (directCdnUrl && !directCdnUrl.includes('back.jpg')) {
           scryfallCdnCache.set(cacheKey, directCdnUrl);
+          scryfallMetaCache.set(cacheKey, meta);
+          scryfallMetaCache.set(cleanName.toLowerCase(), meta);
           debouncedSaveCdnCache();
         }
-        onResolved(directCdnUrl);
+        onResolved(meta);
       } else {
-        // Fallback without poisoning cache
-        onResolved('https://cards.scryfall.io/back.jpg');
+        onResolved({ imageUrl: 'https://cards.scryfall.io/back.jpg' });
       }
     } catch (err) {
       console.warn(`Failed fetching CDN image for "${cleanName}":`, err);
-      onResolved('https://cards.scryfall.io/back.jpg');
+      onResolved({ imageUrl: 'https://cards.scryfall.io/back.jpg' });
     }
 
     // Strict 150ms delay between calls prevents Scryfall throttling
@@ -249,6 +413,38 @@ const batchResolveScryfallCards = async (cardList, onProgress = null) => {
     chunks.push(cardList.slice(i, i + chunkSize));
   }
 
+  const recordCardObj = (cardObj) => {
+    const cdnUrl = cardObj.image_uris?.normal || 
+                   cardObj.card_faces?.[0]?.image_uris?.normal || 
+                   cardObj.image_uris?.large || '';
+    const meta = {
+      imageUrl: cdnUrl,
+      colors: extractCardColors(cardObj),
+      rarity: cardObj.rarity || 'common',
+      typeLine: cardObj.type_line || '',
+      usd: parseSafeNumber(cardObj.prices?.usd, 0),
+      usdFoil: parseSafeNumber(cardObj.prices?.usd_foil, 0)
+    };
+    const nameKey = (cardObj.name || '').toLowerCase().trim();
+    const setKey = (cardObj.set || '').toLowerCase().trim();
+
+    if (cardObj.id) {
+      resultMap.set(cardObj.id.toLowerCase(), meta);
+    }
+    if (nameKey) {
+      resultMap.set(`${nameKey}_${setKey}`, meta);
+      if (!resultMap.has(nameKey)) {
+        resultMap.set(nameKey, meta);
+      }
+      if (cdnUrl) {
+        scryfallCdnCache.set(`${nameKey}_${setKey}`, cdnUrl);
+        scryfallCdnCache.set(nameKey, cdnUrl);
+      }
+      scryfallMetaCache.set(`${nameKey}_${setKey}`, meta);
+      scryfallMetaCache.set(nameKey, meta);
+    }
+  };
+
   for (let c = 0; c < chunks.length; c++) {
     const chunk = chunks[c];
     if (onProgress) {
@@ -256,6 +452,9 @@ const batchResolveScryfallCards = async (cardList, onProgress = null) => {
     }
 
     const identifiers = chunk.map((item) => {
+      if (item.scryId && item.scryId.length === 36) {
+        return { id: item.scryId };
+      }
       const cleanName = (item.name || '').replace(/^"|"$/g, '').trim();
       const cleanSet = (item.setCode || '').replace(/[^a-zA-Z0-9]/g, '').trim().toLowerCase();
       if (cleanSet && cleanSet.length >= 3 && cleanSet.length <= 5 && cleanSet !== 'csv') {
@@ -265,38 +464,37 @@ const batchResolveScryfallCards = async (cardList, onProgress = null) => {
     });
 
     try {
-      const res = await fetch('https://api.scryfall.com/cards/collection', {
+      let res = await fetch('https://api.scryfall.com/cards/collection', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ identifiers })
       });
 
+      if (res.status === 429) {
+        await new Promise(r => setTimeout(r, 2000));
+        res = await fetch('https://api.scryfall.com/cards/collection', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifiers })
+        });
+      }
+
       if (res.ok) {
         const json = await res.json();
-        const foundCards = json.data || [];
-        
-        foundCards.forEach((cardObj) => {
-          const cdnUrl = cardObj.image_uris?.normal || 
-                         cardObj.card_faces?.[0]?.image_uris?.normal || 
-                         cardObj.image_uris?.large || '';
-          
-          if (cdnUrl) {
-            const nameKey = (cardObj.name || '').toLowerCase().trim();
-            const setKey = (cardObj.set || '').toLowerCase().trim();
-            resultMap.set(`${nameKey}_${setKey}`, cdnUrl);
-            if (!resultMap.has(nameKey)) {
-              resultMap.set(nameKey, cdnUrl);
-            }
-            scryfallCdnCache.set(`${nameKey}_${setKey}`, cdnUrl);
-            scryfallCdnCache.set(nameKey, cdnUrl);
-          }
-        });
+        (json.data || []).forEach(recordCardObj);
 
-        // If some cards with a set code failed, retry them by name alone
+        // If some cards failed by ID or set code, retry them by name alone
         const notFound = json.not_found || [];
-        const retryNames = notFound.filter(nf => nf.name && nf.set).map(nf => ({ name: nf.name }));
+        const retryById = notFound
+          .filter(nf => nf.id)
+          .map(nf => chunk.find(item => item.scryId === nf.id))
+          .filter(item => item && item.name)
+          .map(item => ({ name: item.name.replace(/^"|"$/g, '').trim() }));
+        const retryBySet = notFound.filter(nf => nf.name && nf.set).map(nf => ({ name: nf.name }));
+        const retryNames = [...retryById, ...retryBySet];
         if (retryNames.length > 0) {
           try {
+            await new Promise(r => setTimeout(r, 120));
             const retryRes = await fetch('https://api.scryfall.com/cards/collection', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -304,15 +502,7 @@ const batchResolveScryfallCards = async (cardList, onProgress = null) => {
             });
             if (retryRes.ok) {
               const retryJson = await retryRes.json();
-              (retryJson.data || []).forEach((cardObj) => {
-                const cdnUrl = cardObj.image_uris?.normal || 
-                               cardObj.card_faces?.[0]?.image_uris?.normal || '';
-                if (cdnUrl) {
-                  const nameKey = (cardObj.name || '').toLowerCase().trim();
-                  resultMap.set(nameKey, cdnUrl);
-                  scryfallCdnCache.set(nameKey, cdnUrl);
-                }
-              });
+              (retryJson.data || []).forEach(recordCardObj);
             }
           } catch (e) {}
         }
@@ -322,7 +512,7 @@ const batchResolveScryfallCards = async (cardList, onProgress = null) => {
     }
 
     if (c < chunks.length - 1) {
-      await new Promise(r => setTimeout(r, 100)); // Polite pause between batches
+      await new Promise(r => setTimeout(r, 120)); // Polite pause between batches
     }
   }
 
@@ -336,7 +526,8 @@ const CardImage = ({
   alt, 
   cardName, 
   setCode, 
-  cardId, 
+  cardId,
+  canHeal = false,
   className, 
   fallback = 'https://cards.scryfall.io/back.jpg' 
 }) => {
@@ -362,6 +553,13 @@ const CardImage = ({
     }
     return null;
   });
+
+  // Keep resolvedUrl in sync when parent passes an updated src (e.g., after batch sync)
+  useEffect(() => {
+    if (src && !src.includes('api.scryfall.com') && src !== resolvedUrl) {
+      setResolvedUrl(src);
+    }
+  }, [src, resolvedUrl]);
 
   // IntersectionObserver for true lazy loading with settle delay:
   // Cards scrolled past quickly won't trigger unnecessary network requests
@@ -405,27 +603,39 @@ const CardImage = ({
     }
 
     // Check if in cache
-    if (scryfallCdnCache.has(cacheKey)) {
-      const cached = scryfallCdnCache.get(cacheKey);
-      setResolvedUrl(cached);
-      // Auto-heal Firestore record if it still has an api.scryfall.com link
-      if (cardId && src && src.includes('api.scryfall.com') && cached.includes('cards.scryfall.io')) {
-        updateDoc(doc(db, 'cards', cardId), { imageUrl: cached }).catch(() => {});
+    const cachedMeta = scryfallMetaCache.get(cacheKey) || scryfallMetaCache.get(cleanName.toLowerCase());
+    const cachedImg = cachedMeta?.imageUrl || scryfallCdnCache.get(cacheKey);
+    if (cachedImg) {
+      setResolvedUrl(cachedImg);
+      if (canHeal && cardId && cachedImg.includes('cards.scryfall.io')) {
+        const patch = { imageUrl: cachedImg };
+        if (cachedMeta) {
+          patch.colors = cachedMeta.colors;
+          patch.rarity = cachedMeta.rarity;
+          patch.typeLine = cachedMeta.typeLine;
+        }
+        updateDoc(doc(db, 'cards', cardId), patch).catch(() => {});
       }
       return;
     }
 
     // Queue request through polite scheduler with delay
     if (cleanName) {
-      scryfallQueue.enqueue(cleanName, cleanSet, (cdnUrl) => {
+      scryfallQueue.enqueue(cleanName, cleanSet, (meta) => {
+        const cdnUrl = typeof meta === 'string' ? meta : (meta?.imageUrl || fallback);
         setResolvedUrl(cdnUrl);
-        // Auto-heal Firestore in background so future visits never call api.scryfall.com again
-        if (cardId && cdnUrl.includes('cards.scryfall.io')) {
-          updateDoc(doc(db, 'cards', cardId), { imageUrl: cdnUrl }).catch(() => {});
+        if (canHeal && cardId && cdnUrl.includes('cards.scryfall.io')) {
+          const patch = { imageUrl: cdnUrl };
+          if (meta && typeof meta === 'object' && Array.isArray(meta.colors)) {
+            patch.colors = meta.colors;
+            patch.rarity = meta.rarity;
+            patch.typeLine = meta.typeLine;
+          }
+          updateDoc(doc(db, 'cards', cardId), patch).catch(() => {});
         }
       });
     }
-  }, [inView, src, cleanName, cleanSet, cacheKey, cardId]);
+  }, [inView, src, cleanName, cleanSet, cacheKey, cardId, canHeal, fallback]);
 
   // Handle image load failure with retry delay
   const handleImageError = () => {
@@ -482,6 +692,191 @@ const CardImage = ({
   );
 };
 
+// Reusable search & filter bar for both Personal Collection and Community Player Inspector
+const CardFilterBar = ({
+  searchTerm,
+  onSearchChange,
+  searchPlaceholder = 'Search card name or set...',
+  color,
+  onColorChange,
+  rarity,
+  onRarityChange,
+  foil,
+  onFoilChange,
+  minPrice,
+  onMinPriceChange,
+  maxPrice,
+  onMaxPriceChange,
+  sortBy,
+  onSortChange,
+  box,
+  onBoxChange,
+  boxNames = [],
+  viewMode,
+  onViewModeChange,
+  totalCount = 0,
+  filteredCount = 0,
+  hasActiveFilters = false,
+  onResetFilters
+}) => (
+  <div className="bg-gray-900 border border-gray-800 p-4 rounded-2xl space-y-3">
+    <div className="flex flex-col lg:flex-row gap-3 justify-between items-stretch lg:items-center">
+      {/* Text Search */}
+      <div className="relative flex-1 min-w-[220px]">
+        <Search className="w-4 h-4 absolute left-3 top-3 text-gray-500" />
+        <input
+          type="text"
+          placeholder={searchPlaceholder}
+          value={searchTerm}
+          onChange={(e) => onSearchChange(e.target.value)}
+          className="w-full bg-gray-950 border border-gray-800 rounded-xl pl-9 pr-8 py-2 text-sm focus:outline-none focus:border-indigo-500 text-white"
+        />
+        {searchTerm && (
+          <button
+            onClick={() => onSearchChange('')}
+            className="absolute right-2.5 top-2.5 text-gray-500 hover:text-white"
+            title="Clear search"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
+      {/* Color, Rarity, Foil, Price, Box & Sort Controls */}
+      <div className="flex flex-wrap gap-2.5 items-center">
+        <select
+          value={color}
+          onChange={(e) => onColorChange(e.target.value)}
+          aria-label="Filter by color"
+          className="bg-gray-950 border border-gray-800 rounded-xl px-3 py-2 text-sm text-gray-300 focus:outline-none focus:border-indigo-500"
+        >
+          <option value="ALL">All Colors</option>
+          <option value="W">White (W)</option>
+          <option value="U">Blue (U)</option>
+          <option value="B">Black (B)</option>
+          <option value="R">Red (R)</option>
+          <option value="G">Green (G)</option>
+          <option value="C">Colorless</option>
+          <option value="M">Multicolor</option>
+        </select>
+
+        <select
+          value={rarity}
+          onChange={(e) => onRarityChange(e.target.value)}
+          aria-label="Filter by rarity"
+          className="bg-gray-950 border border-gray-800 rounded-xl px-3 py-2 text-sm text-gray-300 focus:outline-none focus:border-indigo-500"
+        >
+          <option value="ALL">All Rarities</option>
+          <option value="common">Common</option>
+          <option value="uncommon">Uncommon</option>
+          <option value="rare">Rare</option>
+          <option value="mythic">Mythic</option>
+        </select>
+
+        <select
+          value={foil}
+          onChange={(e) => onFoilChange(e.target.value)}
+          aria-label="Filter by foil finish"
+          className="bg-gray-950 border border-gray-800 rounded-xl px-3 py-2 text-sm text-gray-300 focus:outline-none focus:border-indigo-500"
+        >
+          <option value="ALL">All Finishes</option>
+          <option value="FOIL">Foil Only ✨</option>
+          <option value="NON_FOIL">Non-Foil Only</option>
+        </select>
+
+        {/* Price Min / Max */}
+        <div className="flex items-center bg-gray-950 border border-gray-800 rounded-xl px-2.5 py-1.5 gap-1.5">
+          <DollarSign className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+          <input
+            type="number"
+            min="0"
+            step="0.5"
+            placeholder="Min $"
+            value={minPrice}
+            onChange={(e) => onMinPriceChange(e.target.value)}
+            aria-label="Minimum price"
+            className="w-16 bg-transparent text-xs text-white placeholder-gray-500 focus:outline-none"
+          />
+          <span className="text-gray-600 text-xs">–</span>
+          <input
+            type="number"
+            min="0"
+            step="0.5"
+            placeholder="Max $"
+            value={maxPrice}
+            onChange={(e) => onMaxPriceChange(e.target.value)}
+            aria-label="Maximum price"
+            className="w-16 bg-transparent text-xs text-white placeholder-gray-500 focus:outline-none"
+          />
+        </div>
+
+        {/* Optional Box Filter */}
+        {onBoxChange && (
+          <select
+            value={box}
+            onChange={(e) => onBoxChange(e.target.value)}
+            aria-label="Filter by box"
+            className="bg-gray-950 border border-gray-800 rounded-xl px-3 py-2 text-sm text-gray-300 focus:outline-none focus:border-indigo-500"
+          >
+            <option value="ALL">All Boxes</option>
+            <option value="__NONE__">No Box</option>
+            {boxNames.map(name => (
+              <option key={name} value={name}>📦 {name}</option>
+            ))}
+          </select>
+        )}
+
+        <select
+          value={sortBy}
+          onChange={(e) => onSortChange(e.target.value)}
+          aria-label="Sort cards"
+          className="bg-gray-950 border border-gray-800 rounded-xl px-3 py-2 text-sm text-gray-300 focus:outline-none focus:border-indigo-500"
+        >
+          <option value="DEFAULT">Sort: Default</option>
+          <option value="PRICE_DESC">Price: High → Low</option>
+          <option value="PRICE_ASC">Price: Low → High</option>
+          <option value="RARITY_DESC">Rarity: High → Low</option>
+          <option value="NAME_ASC">Name: A → Z</option>
+        </select>
+
+        {onViewModeChange && (
+          <div className="flex bg-gray-950 p-1 border border-gray-800 rounded-xl">
+            <button
+              onClick={() => onViewModeChange('grid')}
+              className={`p-1.5 rounded-lg ${viewMode === 'grid' ? 'bg-indigo-600 text-white' : 'text-gray-400 hover:text-white'}`}
+              title="Grid view"
+            >
+              <Grid className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => onViewModeChange('list')}
+              className={`p-1.5 rounded-lg ${viewMode === 'list' ? 'bg-indigo-600 text-white' : 'text-gray-400 hover:text-white'}`}
+              title="List view"
+            >
+              <ListIcon className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+
+    {/* Status & Reset Row */}
+    <div className="flex items-center justify-between text-xs text-gray-400 pt-1 border-t border-gray-800/70">
+      <span>
+        Showing <strong className="text-white">{filteredCount}</strong> of <strong className="text-gray-300">{totalCount}</strong> cards
+      </span>
+      {hasActiveFilters && onResetFilters && (
+        <button
+          onClick={onResetFilters}
+          className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300 font-medium transition"
+        >
+          <RotateCcw className="w-3 h-3" /> Reset Filters
+        </button>
+      )}
+    </div>
+  </div>
+);
+
 export default function App() {
   // Auth State
   const [user, setUser] = useState(null);
@@ -512,11 +907,21 @@ export default function App() {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedColor, setSelectedColor] = useState('ALL');
   const [selectedRarity, setSelectedRarity] = useState('ALL');
+  const [selectedFoil, setSelectedFoil] = useState('ALL');
+  const [minPrice, setMinPrice] = useState('');
+  const [maxPrice, setMaxPrice] = useState('');
+  const [sortBy, setSortBy] = useState('DEFAULT');
 
   // Community Inspector Filters
   const [communitySearchTerm, setCommunitySearchTerm] = useState('');
   const [communityColor, setCommunityColor] = useState('ALL');
   const [communityRarity, setCommunityRarity] = useState('ALL');
+  const [communityFoil, setCommunityFoil] = useState('ALL');
+  const [communityMinPrice, setCommunityMinPrice] = useState('');
+  const [communityMaxPrice, setCommunityMaxPrice] = useState('');
+  const [communityBox, setCommunityBox] = useState('ALL');
+  const [communitySortBy, setCommunitySortBy] = useState('DEFAULT');
+  const [metaVersion, setMetaVersion] = useState(0);
   
   // Scryfall Search & Printings State
   const [queryName, setQueryName] = useState('');
@@ -549,26 +954,31 @@ export default function App() {
   const [offeredCards, setOfferedCards] = useState([]);
   const [requestedCards, setRequestedCards] = useState([]);
 
-  // Batch Image Sync / Repair State
+  // Batch Image & Metadata Sync / Repair State
   const [isRepairingImages, setIsRepairingImages] = useState(false);
   const [repairStatus, setRepairStatus] = useState('');
 
-  // Check how many cards need direct CDN image URLs
+  // Check how many cards need direct CDN image URLs or missing Scryfall colors/rarity
   const cardsNeedingRepair = useMemo(() => {
-    return cards.filter(c => !c.imageUrl || !c.imageUrl.includes('cards.scryfall.io'));
+    return cards.filter(c =>
+      !c.imageUrl ||
+      !c.imageUrl.includes('cards.scryfall.io') ||
+      c.typeLine === 'Imported Card' ||
+      !Array.isArray(c.colors)
+    );
   }, [cards]);
 
   const handleRepairAllImages = async () => {
     if (isRepairingImages || !user || cardsNeedingRepair.length === 0) return;
     setIsRepairingImages(true);
-    setRepairStatus(`Resolving permanent CDN images for ${cardsNeedingRepair.length} cards...`);
+    setRepairStatus(`Resolving images, colors & rarity for ${cardsNeedingRepair.length} cards...`);
 
     try {
       const resolvedMap = await batchResolveScryfallCards(cardsNeedingRepair, (pct, current, total) => {
-        setRepairStatus(`Batch resolving images: batch ${current} of ${total} (${pct}%)...`);
+        setRepairStatus(`Batch resolving card data: batch ${current} of ${total} (${pct}%)...`);
       });
 
-      setRepairStatus('Saving high-speed CDN links to Firestore database...');
+      setRepairStatus('Saving CDN links, colors & rarity to Firestore database...');
       let updatedCount = 0;
 
       // Update in chunks of 100 via Firestore writeBatch
@@ -579,21 +989,31 @@ export default function App() {
         slice.forEach(c => {
           const cleanName = (c.name || '').toLowerCase().trim();
           const cleanSet = (c.setCode || '').toLowerCase().trim();
-          const cdnUrl = resolvedMap.get(`${cleanName}_${cleanSet}`) || resolvedMap.get(cleanName);
+          const meta = resolvedMap.get(`${cleanName}_${cleanSet}`) || resolvedMap.get(cleanName);
 
-          if (cdnUrl) {
-            batch.update(doc(db, 'cards', c.id), { imageUrl: cdnUrl });
-            updatedCount++;
+          if (meta) {
+            const patch = {};
+            if (meta.imageUrl) patch.imageUrl = meta.imageUrl;
+            if (Array.isArray(meta.colors)) patch.colors = meta.colors;
+            if (meta.typeLine) patch.typeLine = meta.typeLine;
+            if (meta.rarity && (c.typeLine === 'Imported Card' || !c.rarity)) {
+              patch.rarity = meta.rarity;
+            }
+            if (Object.keys(patch).length > 0) {
+              batch.update(doc(db, 'cards', c.id), patch);
+              updatedCount++;
+            }
           }
         });
 
         await batch.commit();
       }
 
-      setRepairStatus(`✅ Successfully synced and saved permanent CDN images for ${updatedCount} cards!`);
+      setMetaVersion((v) => v + 1);
+      setRepairStatus(`✅ Successfully synced images, colors & rarity for ${updatedCount} cards!`);
     } catch (err) {
       console.error('Image batch sync failed:', err);
-      setRepairStatus(`❌ Image sync failed: ${err.message}`);
+      setRepairStatus(`❌ Card sync failed: ${err.message}`);
     } finally {
       setIsRepairingImages(false);
       setTimeout(() => setRepairStatus(''), 6000);
@@ -853,7 +1273,7 @@ export default function App() {
           collectorNumber: selectedPrinting.collector_number || '',
           quantity: qtyToAdd,
           price: finalPrice,
-          colors: selectedPrinting.colors || selectedPrinting.color_identity || [],
+          colors: extractCardColors(selectedPrinting),
           rarity: selectedPrinting.rarity || 'common',
           typeLine: selectedPrinting.type_line || '',
           imageUrl: imageUrl,
@@ -946,7 +1366,8 @@ export default function App() {
     setImportStatus(`Parsing & importing cards${targetBox ? ` into box "${targetBox}"` : ''}...`);
 
     try {
-      const lines = rawText.trim().split(/\r\n|\n/);
+      const cleanedRaw = rawText.replace(/^\uFEFF/, '').trim();
+      const lines = cleanedRaw.split(/\r\n|\n/);
       if (lines.length === 0) return;
 
       const parsedHeaderRow = parseCsvLine(lines[0]);
@@ -969,23 +1390,28 @@ export default function App() {
         let quantity = 1;
         let setName = 'Imported Set';
         let setCode = '';
+        let rawPrice = '';
         let price = 0.50;
         let isFoilEntry = false;
-        let rarity = 'rare';
+        let rarity = '';
+        let csvColors = null;
         let directCdn = '';
+        let scryId = '';
 
         if (hasHeaders) {
           name = getColValue(rowParts, headers, ['name', 'card name', 'product name', 'card']);
           quantity = parseSafeNumber(getColValue(rowParts, headers, ['count', 'qty', 'quantity', 'amount']), 1);
           setCode = getColValue(rowParts, headers, ['edition code', 'set code', 'code']);
           setName = getColValue(rowParts, headers, ['edition', 'set name', 'set', 'expansion']) || 'Imported Set';
-          price = parseSafeNumber(getColValue(rowParts, headers, ['price', 'usd', 'value', 'market', 'purchase price']), 0.50);
-          rarity = getColValue(rowParts, headers, ['rarity']) || 'rare';
+          rawPrice = getColValue(rowParts, headers, ['price', 'usd', 'value', 'market', 'purchase price']);
+          price = parseSafeNumber(rawPrice, 0.50);
+          rarity = getColValue(rowParts, headers, ['rarity']);
+          csvColors = parseCsvColors(getColValue(rowParts, headers, ['colors', 'color', 'color identity']));
           const foilVal = getColValue(rowParts, headers, ['foil', 'finish']).toLowerCase();
-          isFoilEntry = foilVal.includes('foil') || foilVal === 'yes' || foilVal === 'true' || foilVal === '1';
+          isFoilEntry = foilVal.includes('foil') || foilVal === 'etched' || foilVal === 'yes' || foilVal === 'true' || foilVal === '1';
 
           // Check if CSV exports direct Scryfall ID (ManaBox, Moxfield, Archidekt, etc.)
-          const scryId = getColValue(rowParts, headers, ['scryfall id', 'scryfall_id', 'id']);
+          scryId = getColValue(rowParts, headers, ['scryfall id', 'scryfall_id', 'id']).toLowerCase();
           if (scryId && scryId.length === 36) {
             directCdn = `https://cards.scryfall.io/normal/front/${scryId[0]}/${scryId[1]}/${scryId}.jpg`;
           }
@@ -993,21 +1419,35 @@ export default function App() {
           name = rowParts[0].replace(/^"|"$/g, '').trim();
           quantity = parseSafeNumber(rowParts[1], 1);
           setName = rowParts[2] ? rowParts[2].replace(/^"|"$/g, '').trim() : 'Imported Binder';
-          price = parseSafeNumber(rowParts[3], 0.50);
+          rawPrice = rowParts[3] || '';
+          price = parseSafeNumber(rawPrice, 0.50);
         }
 
         if (name && !isNaN(quantity) && quantity > 0) {
           const cleanSet = (setCode && setCode.length >= 3 && setCode.length <= 5 && setCode !== 'CSV') ? setCode.toLowerCase().trim() : '';
           const cacheKey = `${name.toLowerCase().trim()}_${cleanSet}`;
-          const cachedCdn = directCdn || scryfallCdnCache.get(cacheKey) || scryfallCdnCache.get(name.toLowerCase().trim()) || '';
+          const cachedMeta = scryfallMetaCache.get(cacheKey) || scryfallMetaCache.get(name.toLowerCase().trim());
+          const cachedCdn = directCdn || cachedMeta?.imageUrl || scryfallCdnCache.get(cacheKey) || scryfallCdnCache.get(name.toLowerCase().trim()) || '';
+
+          let resolvedPrice = price;
+          if (!rawPrice && cachedMeta) {
+            const marketPrice = isFoilEntry ? (cachedMeta.usdFoil || cachedMeta.usd) : cachedMeta.usd;
+            if (marketPrice > 0) resolvedPrice = marketPrice;
+          }
 
           parsedCards.push({
             name,
             setName,
             setCode: setCode || 'CSV',
+            scryId: scryId && scryId.length === 36 ? scryId : '',
             quantity,
-            price,
-            rarity: rarity.toLowerCase(),
+            price: resolvedPrice,
+            hasExplicitPrice: Boolean(rawPrice),
+            rarity: (rarity || cachedMeta?.rarity || 'rare').toLowerCase(),
+            hasExplicitRarity: Boolean(rarity),
+            colors: csvColors !== null ? csvColors : (cachedMeta?.colors || ['C']),
+            hasResolvedMeta: Boolean(cachedMeta),
+            typeLine: cachedMeta?.typeLine || 'Imported Card',
             isFoil: isFoilEntry,
             imageUrl: cachedCdn
           });
@@ -1016,24 +1456,32 @@ export default function App() {
 
       setImportTotal(parsedCards.length);
 
-      // Step 2: Batch-resolve any missing CDN images via /cards/collection (75 at a time)
-      const needResolution = parsedCards.filter(c => !c.imageUrl);
+      // Step 2: Batch-resolve missing CDN images & card colors/rarity via /cards/collection (75 at a time)
+      const needResolution = parsedCards.filter(c => !c.imageUrl || !c.hasResolvedMeta);
       if (needResolution.length > 0) {
-        setImportStatus(`Batch resolving ${needResolution.length} images via Scryfall Batch API (bypassing rate limits)...`);
+        setImportStatus(`Batch resolving ${needResolution.length} cards via Scryfall Batch API (images, colors & rarity)...`);
         const resolvedMap = await batchResolveScryfallCards(needResolution, (pct) => {
           setImportProgress(Math.round(pct * 0.4)); // First 40% of progress
         });
 
         parsedCards.forEach(c => {
-          if (!c.imageUrl) {
-            const cleanName = c.name.toLowerCase().trim();
-            const cleanSet = c.setCode.toLowerCase().trim();
-            c.imageUrl = resolvedMap.get(`${cleanName}_${cleanSet}`) || resolvedMap.get(cleanName) || '';
+          const cleanName = c.name.toLowerCase().trim();
+          const cleanSet = c.setCode.toLowerCase().trim();
+          const meta = (c.scryId && resolvedMap.get(c.scryId)) || resolvedMap.get(`${cleanName}_${cleanSet}`) || resolvedMap.get(cleanName);
+          if (meta) {
+            if (meta.imageUrl) c.imageUrl = meta.imageUrl;
+            if (Array.isArray(meta.colors)) c.colors = meta.colors;
+            if (!c.hasExplicitRarity && meta.rarity) c.rarity = meta.rarity;
+            if (meta.typeLine) c.typeLine = meta.typeLine;
+            if (!c.hasExplicitPrice) {
+              const marketPrice = c.isFoil ? (meta.usdFoil || meta.usd) : meta.usd;
+              if (marketPrice > 0) c.price = marketPrice;
+            }
           }
         });
       }
 
-      // Step 3: Save cards into Firestore with permanent CDN URLs
+      // Step 3: Save cards into Firestore with permanent CDN URLs & real card metadata
       setImportStatus(`Saving ${parsedCards.length} cards with permanent CDN images...`);
       let addedCount = 0;
 
@@ -1046,9 +1494,9 @@ export default function App() {
           setCode: c.setCode,
           quantity: c.quantity,
           price: c.price,
-          colors: ['C'],
+          colors: c.colors,
           rarity: c.rarity,
-          typeLine: 'Imported Card',
+          typeLine: c.typeLine,
           imageUrl: c.imageUrl,
           isFoil: c.isFoil,
           boxName: targetBox,
@@ -1101,16 +1549,36 @@ export default function App() {
     return [...new Set(names)].sort();
   }, [cards]);
 
-  // Personal Filtered Cards
-  const filteredCards = cards.filter((c) => {
-    const matchesSearch = c.name.toLowerCase().includes(searchTerm.toLowerCase()) || 
-                          c.setName.toLowerCase().includes(searchTerm.toLowerCase());
-    const matchesColor = selectedColor === 'ALL' || (c.colors && c.colors.includes(selectedColor));
-    const matchesRarity = selectedRarity === 'ALL' || c.rarity.toLowerCase() === selectedRarity.toLowerCase();
-    const matchesBox = selectedBox === 'ALL' || (c.boxName || '') === selectedBox ||
-                       (selectedBox === '__NONE__' && !c.boxName);
-    return matchesSearch && matchesColor && matchesRarity && matchesBox;
-  });
+  // Personal Filtered & Sorted Cards
+  const filteredCards = useMemo(() => {
+    return filterAndSortCards(cards, {
+      searchTerm,
+      color: selectedColor,
+      rarity: selectedRarity,
+      foil: selectedFoil,
+      minPrice,
+      maxPrice,
+      box: selectedBox,
+      sortBy
+    });
+  }, [cards, searchTerm, selectedColor, selectedRarity, selectedFoil, minPrice, maxPrice, selectedBox, sortBy, metaVersion]);
+
+  const hasActivePersonalFilters = Boolean(
+    searchTerm || selectedColor !== 'ALL' || selectedRarity !== 'ALL' ||
+    selectedFoil !== 'ALL' || minPrice !== '' || maxPrice !== '' ||
+    selectedBox !== 'ALL' || sortBy !== 'DEFAULT'
+  );
+
+  const resetPersonalFilters = () => {
+    setSearchTerm('');
+    setSelectedColor('ALL');
+    setSelectedRarity('ALL');
+    setSelectedFoil('ALL');
+    setMinPrice('');
+    setMaxPrice('');
+    setSelectedBox('ALL');
+    setSortBy('DEFAULT');
+  };
 
   // Personal Metrics
   const totalCardsCount = useMemo(() => {
@@ -1132,15 +1600,64 @@ export default function App() {
     return allPublicCards.filter(c => c.userId === selectedPlayer.uid);
   }, [selectedPlayer, allPublicCards]);
 
-  const filteredCommunityPlayerCards = useMemo(() => {
-    return selectedPlayerCards.filter((c) => {
-      const matchesSearch = c.name.toLowerCase().includes(communitySearchTerm.toLowerCase()) || 
-                            c.setName.toLowerCase().includes(communitySearchTerm.toLowerCase());
-      const matchesColor = communityColor === 'ALL' || (c.colors && c.colors.includes(communityColor));
-      const matchesRarity = communityRarity === 'ALL' || c.rarity.toLowerCase() === communityRarity.toLowerCase();
-      return matchesSearch && matchesColor && matchesRarity;
+  const selectedPlayerBoxNames = useMemo(() => {
+    const names = selectedPlayerCards.map(c => c.boxName || '').filter(Boolean);
+    return [...new Set(names)].sort();
+  }, [selectedPlayerCards]);
+
+  // Background metadata resolution for another player's un-synced CSV cards so color/rarity filters always work
+  useEffect(() => {
+    if (!selectedPlayer || selectedPlayerCards.length === 0) return;
+
+    const unresolved = selectedPlayerCards.filter((c) => {
+      const isPlaceholder = c.typeLine === 'Imported Card' || !Array.isArray(c.colors);
+      if (!isPlaceholder) return false;
+      const setKey = getCardCacheKey(c.name, c.setCode);
+      const nameKey = (c.name || '').trim().toLowerCase();
+      return !scryfallMetaCache.has(setKey) && !scryfallMetaCache.has(nameKey);
     });
-  }, [selectedPlayerCards, communitySearchTerm, communityColor, communityRarity]);
+
+    if (unresolved.length === 0) return;
+
+    let cancelled = false;
+    batchResolveScryfallCards(unresolved).then(() => {
+      if (!cancelled) {
+        setMetaVersion((v) => v + 1);
+      }
+    });
+
+    return () => { cancelled = true; };
+  }, [selectedPlayer, selectedPlayerCards]);
+
+  const filteredCommunityPlayerCards = useMemo(() => {
+    return filterAndSortCards(selectedPlayerCards, {
+      searchTerm: communitySearchTerm,
+      color: communityColor,
+      rarity: communityRarity,
+      foil: communityFoil,
+      minPrice: communityMinPrice,
+      maxPrice: communityMaxPrice,
+      box: communityBox,
+      sortBy: communitySortBy
+    });
+  }, [selectedPlayerCards, communitySearchTerm, communityColor, communityRarity, communityFoil, communityMinPrice, communityMaxPrice, communityBox, communitySortBy, metaVersion]);
+
+  const hasActiveCommunityFilters = Boolean(
+    communitySearchTerm || communityColor !== 'ALL' || communityRarity !== 'ALL' ||
+    communityFoil !== 'ALL' || communityMinPrice !== '' || communityMaxPrice !== '' ||
+    communityBox !== 'ALL' || communitySortBy !== 'DEFAULT'
+  );
+
+  const resetCommunityFilters = () => {
+    setCommunitySearchTerm('');
+    setCommunityColor('ALL');
+    setCommunityRarity('ALL');
+    setCommunityFoil('ALL');
+    setCommunityMinPrice('');
+    setCommunityMaxPrice('');
+    setCommunityBox('ALL');
+    setCommunitySortBy('DEFAULT');
+  };
 
   // Trade Calculator Totals
   const offeredTotal = offeredCards.reduce((acc, c) => acc + (parseSafeNumber(c.price, 0) * (c.tradeQty || 1)), 0).toFixed(2);
@@ -1381,75 +1898,34 @@ export default function App() {
               </div>
             </div>
 
-            <div className="bg-gray-900 border border-gray-800 p-4 rounded-2xl flex flex-col md:flex-row gap-4 justify-between items-center">
-              <div className="relative w-full md:w-96">
-                <Search className="w-4 h-4 absolute left-3 top-3 text-gray-500" />
-                <input
-                  type="text"
-                  placeholder="Search card name or set..."
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  className="w-full bg-gray-950 border border-gray-800 rounded-xl pl-9 pr-4 py-2 text-sm focus:outline-none focus:border-indigo-500 text-white"
-                />
-              </div>
+            <CardFilterBar
+              searchTerm={searchTerm}
+              onSearchChange={setSearchTerm}
+              searchPlaceholder="Search card name or set..."
+              color={selectedColor}
+              onColorChange={setSelectedColor}
+              rarity={selectedRarity}
+              onRarityChange={setSelectedRarity}
+              foil={selectedFoil}
+              onFoilChange={setSelectedFoil}
+              minPrice={minPrice}
+              onMinPriceChange={setMinPrice}
+              maxPrice={maxPrice}
+              onMaxPriceChange={setMaxPrice}
+              sortBy={sortBy}
+              onSortChange={setSortBy}
+              box={selectedBox}
+              onBoxChange={setSelectedBox}
+              boxNames={allBoxNames}
+              viewMode={viewMode}
+              onViewModeChange={setViewMode}
+              totalCount={cards.length}
+              filteredCount={filteredCards.length}
+              hasActiveFilters={hasActivePersonalFilters}
+              onResetFilters={resetPersonalFilters}
+            />
 
-              <div className="flex flex-wrap gap-3 w-full md:w-auto items-center">
-                <select
-                  value={selectedColor}
-                  onChange={(e) => setSelectedColor(e.target.value)}
-                  className="bg-gray-950 border border-gray-800 rounded-xl px-3 py-2 text-sm text-gray-300 focus:outline-none focus:border-indigo-500"
-                >
-                  <option value="ALL">All Colors</option>
-                  <option value="W">White</option>
-                  <option value="U">Blue</option>
-                  <option value="B">Black</option>
-                  <option value="R">Red</option>
-                  <option value="G">Green</option>
-                </select>
-
-                <select
-                  value={selectedRarity}
-                  onChange={(e) => setSelectedRarity(e.target.value)}
-                  className="bg-gray-950 border border-gray-800 rounded-xl px-3 py-2 text-sm text-gray-300 focus:outline-none focus:border-indigo-500"
-                >
-                  <option value="ALL">All Rarities</option>
-                  <option value="common">Common</option>
-                  <option value="uncommon">Uncommon</option>
-                  <option value="rare">Rare</option>
-                  <option value="mythic">Mythic</option>
-                </select>
-
-                {/* Box filter */}
-                <select
-                  value={selectedBox}
-                  onChange={(e) => setSelectedBox(e.target.value)}
-                  className="bg-gray-950 border border-gray-800 rounded-xl px-3 py-2 text-sm text-gray-300 focus:outline-none focus:border-indigo-500"
-                >
-                  <option value="ALL">All Boxes</option>
-                  <option value="__NONE__">No Box</option>
-                  {allBoxNames.map(name => (
-                    <option key={name} value={name}>📦 {name}</option>
-                  ))}
-                </select>
-
-                <div className="flex bg-gray-950 p-1 border border-gray-800 rounded-xl">
-                  <button
-                    onClick={() => setViewMode('grid')}
-                    className={`p-1.5 rounded-lg ${viewMode === 'grid' ? 'bg-indigo-600 text-white' : 'text-gray-400 hover:text-white'}`}
-                  >
-                    <Grid className="w-4 h-4" />
-                  </button>
-                  <button
-                    onClick={() => setViewMode('list')}
-                    className={`p-1.5 rounded-lg ${viewMode === 'list' ? 'bg-indigo-600 text-white' : 'text-gray-400 hover:text-white'}`}
-                  >
-                    <ListIcon className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Sync Images Banner for cards missing CDN URLs */}
+            {/* Sync Images & Metadata Banner for cards missing CDN URLs or Scryfall colors/rarity */}
             {cardsNeedingRepair.length > 0 && (
               <div className="bg-gradient-to-r from-indigo-950/60 to-purple-950/40 border border-indigo-500/40 rounded-2xl p-4 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-lg shadow-indigo-950/30">
                 <div className="flex items-center gap-3">
@@ -1458,10 +1934,10 @@ export default function App() {
                   </div>
                   <div>
                     <h4 className="text-sm font-bold text-white flex items-center gap-2">
-                      Sync Card Images ({cardsNeedingRepair.length} cards need high-speed CDN links)
+                      Sync Card Data &amp; Images ({cardsNeedingRepair.length} cards need CDN links, colors, or rarity)
                     </h4>
                     <p className="text-xs text-gray-400">
-                      Resolves cards in batches of 75 using Scryfall's Collection API to bypass rate limits and save permanent Cloudflare CDN links.
+                      Resolves cards in batches of 75 using Scryfall's Collection API to populate direct CDN images, card colors, and rarities.
                     </p>
                   </div>
                 </div>
@@ -1471,7 +1947,7 @@ export default function App() {
                   className="w-full sm:w-auto px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold transition disabled:opacity-50 flex items-center justify-center gap-2 whitespace-nowrap shadow-lg shadow-indigo-600/30"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isRepairingImages ? 'animate-spin' : ''}`} />
-                  {isRepairingImages ? 'Syncing...' : `Sync All ${cardsNeedingRepair.length} Images`}
+                  {isRepairingImages ? 'Syncing...' : `Sync All ${cardsNeedingRepair.length} Cards`}
                 </button>
               </div>
             )}
@@ -1512,6 +1988,7 @@ export default function App() {
                         setCode={card.setCode}
                         src={card.imageUrl}
                         alt={card.name}
+                        canHeal={true}
                         className="absolute inset-0 w-full h-full group-hover:scale-105 transition duration-300"
                       />
                       <div className="absolute top-2 right-2 bg-gray-950/80 backdrop-blur text-xs px-2 py-1 rounded-lg font-bold border border-gray-700 text-indigo-300">
@@ -2142,7 +2619,10 @@ export default function App() {
                       return (
                         <div
                           key={player.uid}
-                          onClick={() => setSelectedPlayer(player)}
+                          onClick={() => {
+                            setSelectedPlayer(player);
+                            resetCommunityFilters();
+                          }}
                           className={`bg-gray-900 border rounded-2xl p-5 hover:border-indigo-500 cursor-pointer transition flex flex-col justify-between group ${
                             isCurrentUser ? 'border-indigo-500/50 bg-indigo-950/20' : 'border-gray-800'
                           }`}
@@ -2173,7 +2653,7 @@ export default function App() {
                           </div>
 
                           <div className="mt-4 pt-2 text-center text-xs font-semibold text-indigo-400 group-hover:text-indigo-300 flex items-center justify-center gap-1">
-                            Inspect Collection $\rightarrow$
+                            Inspect Collection →
                           </div>
                         </div>
                       );
@@ -2206,45 +2686,30 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="bg-gray-900 border border-gray-800 p-4 rounded-2xl flex flex-col md:flex-row gap-4 justify-between items-center">
-                  <div className="relative w-full md:w-96">
-                    <Search className="w-4 h-4 absolute left-3 top-3 text-gray-500" />
-                    <input
-                      type="text"
-                      placeholder="Search player's cards..."
-                      value={communitySearchTerm}
-                      onChange={(e) => setCommunitySearchTerm(e.target.value)}
-                      className="w-full bg-gray-950 border border-gray-800 rounded-xl pl-9 pr-4 py-2 text-sm focus:outline-none focus:border-indigo-500 text-white"
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap gap-3 w-full md:w-auto">
-                    <select
-                      value={communityColor}
-                      onChange={(e) => setCommunityColor(e.target.value)}
-                      className="bg-gray-950 border border-gray-800 rounded-xl px-3 py-2 text-sm text-gray-300 focus:outline-none focus:border-indigo-500"
-                    >
-                      <option value="ALL">All Colors</option>
-                      <option value="W">White</option>
-                      <option value="U">Blue</option>
-                      <option value="B">Black</option>
-                      <option value="R">Red</option>
-                      <option value="G">Green</option>
-                    </select>
-
-                    <select
-                      value={communityRarity}
-                      onChange={(e) => setCommunityRarity(e.target.value)}
-                      className="bg-gray-950 border border-gray-800 rounded-xl px-3 py-2 text-sm text-gray-300 focus:outline-none focus:border-indigo-500"
-                    >
-                      <option value="ALL">All Rarities</option>
-                      <option value="common">Common</option>
-                      <option value="uncommon">Uncommon</option>
-                      <option value="rare">Rare</option>
-                      <option value="mythic">Mythic</option>
-                    </select>
-                  </div>
-                </div>
+                <CardFilterBar
+                  searchTerm={communitySearchTerm}
+                  onSearchChange={setCommunitySearchTerm}
+                  searchPlaceholder="Search player's cards by name or set..."
+                  color={communityColor}
+                  onColorChange={setCommunityColor}
+                  rarity={communityRarity}
+                  onRarityChange={setCommunityRarity}
+                  foil={communityFoil}
+                  onFoilChange={setCommunityFoil}
+                  minPrice={communityMinPrice}
+                  onMinPriceChange={setCommunityMinPrice}
+                  maxPrice={communityMaxPrice}
+                  onMaxPriceChange={setCommunityMaxPrice}
+                  sortBy={communitySortBy}
+                  onSortChange={setCommunitySortBy}
+                  box={communityBox}
+                  onBoxChange={selectedPlayerBoxNames.length > 0 ? setCommunityBox : undefined}
+                  boxNames={selectedPlayerBoxNames}
+                  totalCount={selectedPlayerCards.length}
+                  filteredCount={filteredCommunityPlayerCards.length}
+                  hasActiveFilters={hasActiveCommunityFilters}
+                  onResetFilters={resetCommunityFilters}
+                />
 
                 {filteredCommunityPlayerCards.length === 0 ? (
                   <div className="text-center py-20 border border-dashed border-gray-800 rounded-2xl bg-gray-900/40">
